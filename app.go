@@ -140,9 +140,6 @@ func (a *App) Connect(profileID string) (topo.Topology, error) {
 	if err != nil {
 		return topo.Topology{}, err
 	}
-	if p.IsMariaDB() {
-		return topo.Topology{}, fmt.Errorf("MariaDB 프로필입니다")
-	}
 	t, err := a.mgr.Connect(a.ctx, p)
 	if err == nil && len(t.FoundNodes) > 0 {
 		// Saved straight to the store, not via SaveProfile, so the live
@@ -181,21 +178,23 @@ func (a *App) Disconnect(profileID string) {
 	}
 }
 
+// IsConnected reports the Redis connection; the MariaDB login rides along and
+// is reported by GetDBInfo.
 func (a *App) IsConnected(profileID string) bool {
-	return (a.mgr != nil && a.mgr.IsConnected(profileID)) ||
-		(a.db != nil && a.db.IsConnected(profileID))
+	return a.mgr != nil && a.mgr.IsConnected(profileID)
 }
 
-// ---- MariaDB connection ----
+// ---- MariaDB (alongside Redis) ----
 
-// ConnectDB connects a MariaDB profile, trying its server IPs in order.
+// ConnectDB logs in to the profile's MariaDB, trying its servers in order. The
+// frontend calls it right after Connect; a failure here leaves Redis usable.
 func (a *App) ConnectDB(profileID string) (mdb.Info, error) {
 	p, err := a.profiles.Get(profileID)
 	if err != nil {
 		return mdb.Info{}, err
 	}
-	if !p.IsMariaDB() {
-		return mdb.Info{}, fmt.Errorf("MariaDB 프로필이 아닙니다")
+	if !p.HasDB() {
+		return mdb.Info{}, fmt.Errorf("프로필에 MariaDB 사용자가 없습니다")
 	}
 	return a.db.Connect(a.ctx, p)
 }
@@ -203,6 +202,12 @@ func (a *App) ConnectDB(profileID string) (mdb.Info, error) {
 // GetDBInfo returns what ConnectDB reported for a live MariaDB connection.
 func (a *App) GetDBInfo(profileID string) (mdb.Info, error) {
 	return a.db.Info(profileID)
+}
+
+// LookupCheckpoints returns the DB rows (name, unit, conversion, device) for
+// checkpoint ids, so Redis checkpoint values can be read in context.
+func (a *App) LookupCheckpoints(profileID string, ids []int64) ([]mdb.CheckpointInfo, error) {
+	return a.db.LookupCheckpoints(a.ctx, profileID, ids)
 }
 
 func (a *App) GetTopology(profileID string) (topo.Topology, error) {

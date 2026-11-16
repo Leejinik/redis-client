@@ -1,10 +1,10 @@
-// Package mdb owns per-profile MariaDB connections. For now it only connects
-// and reports what it reached (server, version, Galera state); query features
-// build on Manager.DB later.
+// Package mdb owns the MariaDB login that rides along with a Redis profile. It
+// is only read from: it reports what it reached (server, version, Galera
+// state) and looks up the checkpoint rows that explain Redis values.
 //
-// A profile lists one or more server IPs; Connect tries them in order and keeps
-// the first that answers, so a dead node (or the VIP during failover) doesn't
-// block the connection.
+// A profile lists one or more server IPs (by default its Redis servers);
+// Connect tries them in order and keeps the first that answers, so a dead node
+// (or the VIP during failover) doesn't block the connection.
 package mdb
 
 import (
@@ -41,7 +41,7 @@ type Info struct {
 	Hostname    string   `json:"hostname"` // @@hostname of the server
 	User        string   `json:"user"`     // CURRENT_USER(), i.e. the matched account
 	Database    string   `json:"database"`
-	ReadOnly    bool     `json:"readOnly"`       // session locked read-only by the profile
+	ReadOnly    bool     `json:"readOnly"`       // session locked read-only (always: the app never writes the DB)
 	ServerRO    bool     `json:"serverReadOnly"` // @@read_only on the server itself
 	Galera      *Galera  `json:"galera,omitempty"`
 	Skipped     []string `json:"skipped,omitempty"` // "addr: error" for nodes tried before Addr
@@ -69,7 +69,7 @@ func NewManager() *Manager { return &Manager{conns: map[string]*conn{}} }
 func dsn(p profile.Profile, addr string) string {
 	c := mysql.NewConfig()
 	c.User = p.DBUser
-	c.Passwd = p.Password
+	c.Passwd = p.DBPassword
 	c.Net = "tcp"
 	c.Addr = addr
 	c.DBName = p.Database
@@ -77,11 +77,9 @@ func dsn(p profile.Profile, addr string) string {
 	c.ReadTimeout = 30 * time.Second
 	c.WriteTimeout = 30 * time.Second
 	c.AllowNativePasswords = true
-	if p.ReadOnly {
-		// every pooled connection starts read-only, so a later feature can't
-		// write by accident while the profile's safety switch is on
-		c.Params = map[string]string{"tx_read_only": "1"}
-	}
+	// every pooled connection starts read-only: the app only looks things up,
+	// whatever the profile's Redis write switch says
+	c.Params = map[string]string{"tx_read_only": "1"}
 	return c.FormatDSN()
 }
 
@@ -90,11 +88,15 @@ func dsn(p profile.Profile, addr string) string {
 func (m *Manager) Connect(ctx context.Context, p profile.Profile) (Info, error) {
 	p = p.WithDefaults()
 	m.Disconnect(p.ID)
-	if len(p.Nodes) == 0 {
+	if !p.HasDB() {
+		return Info{}, errors.New("프로필에 MariaDB 사용자가 없습니다")
+	}
+	hosts := p.DBHosts()
+	if len(hosts) == 0 {
 		return Info{}, errors.New("서버 IP 가 없습니다")
 	}
 	var skipped []string
-	for _, node := range p.Nodes {
+	for _, node := range hosts {
 		addr := net.JoinHostPort(node, strconv.Itoa(p.DBPort))
 		db, err := sql.Open("mysql", dsn(p, addr))
 		if err == nil {
@@ -119,7 +121,7 @@ func (m *Manager) Connect(ctx context.Context, p profile.Profile) (Info, error) 
 			continue
 		}
 		info.Addr = addr
-		info.ReadOnly = p.ReadOnly
+		info.ReadOnly = true
 		info.Skipped = skipped
 		info.ConnectedAt = time.Now().UnixMilli()
 		m.mu.Lock()

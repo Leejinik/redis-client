@@ -7,6 +7,7 @@ import {
   Connect,
   ConnectDB,
   GetDBInfo,
+  LookupCheckpoints,
   Disconnect,
   IsConnected,
   GetTopology,
@@ -34,7 +35,6 @@ let autoApplyFired = false;
 interface Profile {
   id: string;
   name: string;
-  kind?: string; // "redis" (also "" on old profiles) | "mariadb"
   nodes: string[];
   redisPort: number;
   sentinelPort: number;
@@ -43,8 +43,12 @@ interface Profile {
   sentinelPassword: string;
   aliases: Record<string, string>;
   readOnly: boolean;
-  dbPort: number; // MariaDB only (and dbUser, database)
+  // MariaDB login alongside Redis (empty dbUser = Redis only), used to explain
+  // checkpoint values. dbNodes empty = the Redis servers.
+  dbNodes: string[];
+  dbPort: number;
   dbUser: string;
+  dbPassword: string;
   database: string;
   createdAt?: string;
   updatedAt?: string;
@@ -53,7 +57,6 @@ interface Profile {
 const blankProfile = (): Profile => ({
   id: "",
   name: "",
-  kind: "redis",
   nodes: [],
   redisPort: 5000,
   sentinelPort: 26379,
@@ -62,12 +65,21 @@ const blankProfile = (): Profile => ({
   sentinelPassword: "",
   aliases: {},
   readOnly: true,
+  dbNodes: [],
   dbPort: 3306,
   dbUser: "",
-  database: "",
+  dbPassword: "",
+  database: "liz",
 });
 
-const isMariaDB = (p: Profile | null | undefined) => p?.kind === "mariadb";
+const hasDB = (p: Profile | null | undefined) => !!p?.dbUser;
+
+// checkpoint id of a decoded checkpoint value ("" when the value isn't one)
+function cpIdOf(decoded: Any): string {
+  if (!decoded || !String(decoded.kind || "").startsWith("checkpoint")) return "";
+  const f = (decoded.fields ?? []).find((kv: Any) => kv.field === "id");
+  return f && /^\d+$/.test(f.value) ? f.value : "";
+}
 
 type Any = any;
 
@@ -90,6 +102,16 @@ const STATUS_TABLE =
 // "converted" = 장비 값에 변환식을 적용한 값(장비 원래 숫자가 아님). current_uptime 키의
 // 마지막 칸은 아직 뜻을 확인하지 않아 "원래값" 그대로 둔다.
 const CP_LABEL: Record<string, string> = { id: "번호", formatted: "표시값", timestamp: "시각", converted: "변환된 값", raw: "원래값" };
+
+// cpRows: the MariaDB rows shown under a checkpoint value (and as range columns)
+function cpRows(c: Any): [string, string][] {
+  return [
+    ["포인트 이름", c.name || "-"],
+    ["단위", c.measure || "(없음)"],
+    ["변환식", c.convert || "-"],
+    ["장비", c.deviceId ? `${c.deviceName || "(DB 에 없음)"} · ${c.deviceId}` : "-"],
+  ];
+}
 
 // tzLabel renders this PC's UTC offset, e.g. "UTC+09:00". Decoded times use the
 // PC's zone, not the server's.
@@ -212,7 +234,12 @@ export default function App() {
   const [connErr, setConnErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [foundNote, setFoundNote] = useState("");
-  const [dbInfo, setDbInfo] = useState<Any>(null); // MariaDB connection, see internal/mdb.Info
+  const [dbInfo, setDbInfo] = useState<Any>(null); // MariaDB login next to Redis, see internal/mdb.Info
+  const [dbErr, setDbErr] = useState("");
+  const [dbBusy, setDbBusy] = useState(false);
+  // checkpoint id -> DB row (internal/mdb.CheckpointInfo), or null = no such row
+  const [cpInfo, setCpInfo] = useState<Record<string, Any>>({});
+  const [cpErr, setCpErr] = useState("");
 
   // auto-update
   const [updateInfo, setUpdateInfo] = useState<updater.UpdateInfo | null>(null); // manual badge
@@ -364,14 +391,20 @@ export default function App() {
     setFoundNote("");
     setTopo(null);
     setDbInfo(null);
+    setDbErr("");
+    setCpInfo({});
+    setCpErr("");
     try {
       const isc = (await IsConnected(id)) as Any;
       setConnected(!!isc);
-      if (isc && isMariaDB(profiles.find((p) => p.id === id))) {
-        setDbInfo(await GetDBInfo(id));
-      } else if (isc) {
+      if (isc) {
         const t = (await GetTopology(id)) as Any;
         setTopo(t);
+        try {
+          setDbInfo(await GetDBInfo(id));
+        } catch {
+          /* MariaDB not logged in for this profile */
+        }
       }
     } catch {
       setConnected(false);
@@ -383,15 +416,17 @@ export default function App() {
     setBusy(true);
     setConnErr("");
     setFoundNote("");
+    setDbInfo(null);
+    setDbErr("");
+    setCpInfo({});
+    setCpErr("");
     try {
-      if (isMariaDB(selProfile)) {
-        setDbInfo(await ConnectDB(selId));
-        setConnected(true);
-        return;
-      }
       const t = (await Connect(selId)) as Any;
       setTopo(t);
       setConnected(true);
+      // MariaDB rides along; it runs on its own so a slow or dead DB never
+      // holds up Redis
+      if (hasDB(selProfile)) connectDB(selId);
       // the backend already wrote any servers it found into the profile
       const found: string[] = t?.foundNodes ?? [];
       if (found.length > 0) {
@@ -406,12 +441,44 @@ export default function App() {
     }
   }
 
+  async function connectDB(id: string) {
+    setDbBusy(true);
+    setDbErr("");
+    try {
+      const info = await ConnectDB(id);
+      if (id === selIdRef.current) setDbInfo(info);
+    } catch (e: Any) {
+      if (id === selIdRef.current) setDbErr(String(e));
+    } finally {
+      setDbBusy(false);
+    }
+  }
+
   async function disconnect() {
     if (!selId) return;
     await Disconnect(selId);
     setConnected(false);
     setTopo(null);
     setDbInfo(null);
+    setDbErr("");
+  }
+
+  // ---- checkpoint rows from MariaDB ----
+  // Looks up ids not asked yet; ids the DB has no row for are cached as null.
+  async function lookupCp(ids: string[]) {
+    if (!dbInfo || !selId) return;
+    const want = Array.from(new Set(ids.filter((i) => i && !(i in cpInfo))));
+    if (want.length === 0) return;
+    try {
+      const rows = ((await LookupCheckpoints(selId, want.map((i) => parseInt(i, 10)))) ?? []) as Any[];
+      const add: Record<string, Any> = {};
+      want.forEach((i) => (add[i] = null));
+      rows.forEach((r) => (add[String(r.id)] = r));
+      setCpInfo((prev) => ({ ...prev, ...add }));
+      setCpErr("");
+    } catch (e: Any) {
+      setCpErr(String(e));
+    }
   }
 
   // ---- profile form ----
@@ -510,6 +577,8 @@ export default function App() {
       setMeta(m);
       setValue(v);
       setValReadAt(new Date());
+      const id = cpIdOf(v?.decoded);
+      if (id) lookupCp([id]);
     } catch (e: Any) {
       setValErr(String(e));
     }
@@ -530,10 +599,18 @@ export default function App() {
         parseInt(rTo, 10)
       )) as Any;
       setRItems((items ?? []) as Any[]);
+      lookupCp(((items ?? []) as Any[]).map((it) => cpIdOf(it.decoded)));
     } catch (e: Any) {
       setRErr(String(e));
     }
   }
+
+  // MariaDB can finish logging in after a value or range is already on screen
+  useEffect(() => {
+    if (!dbInfo) return;
+    lookupCp([cpIdOf(value?.decoded), ...rItems.map((it: Any) => cpIdOf(it.decoded))]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbInfo]);
 
   // ---- write ----
   function parseFields(text: string): Record<string, string> {
@@ -678,7 +755,6 @@ export default function App() {
   }
 
   const readOnly = selProfile ? selProfile.readOnly : true;
-  const isDB = isMariaDB(selProfile);
 
   // ---------------- render ----------------
   return (
@@ -686,8 +762,10 @@ export default function App() {
       <Banner
         topo={topo}
         connected={connected}
-        isDB={isDB}
+        hasDB={hasDB(selProfile)}
         dbInfo={dbInfo}
+        dbErr={dbErr}
+        dbBusy={dbBusy}
         readOnly={readOnly}
         profileName={selProfile?.name || ""}
         updateInfo={updateInfo}
@@ -738,9 +816,8 @@ export default function App() {
               >
                 <div className="pname">{p.name}</div>
                 <div className="pmeta mono">
-                  {isMariaDB(p)
-                    ? `MariaDB · ${p.nodes.join(", ")} · ${p.dbUser}${p.database ? " · " + p.database : ""}`
-                    : `Redis · ${p.nodes.join(", ")} · ${p.masterName}`}
+                  {`Redis · ${p.nodes.join(", ")} · ${p.masterName}`}
+                  {hasDB(p) ? ` · MariaDB ${p.dbUser}` : ""}
                   {p.readOnly ? " · 읽기 전용" : " · 쓰기 가능"}
                 </div>
               </div>
@@ -772,7 +849,7 @@ export default function App() {
           {connErr && (
             <div className="err-text">
               연결하지 못했습니다.
-              {(isDB ? summarizeDBErr(connErr) : summarizeConnErr(connErr)).map((s, i) => (
+              {summarizeConnErr(connErr).map((s, i) => (
                 <div key={i}>· {s}</div>
               ))}
               <details style={{ marginTop: 6 }}>
@@ -781,21 +858,23 @@ export default function App() {
               </details>
             </div>
           )}
+          {connected && dbErr && (
+            <div className="warn-text" style={{ padding: "6px 10px" }}>
+              MariaDB 에 연결하지 못했습니다. Redis 는 그대로 쓸 수 있고, checkpoint 의 이름·단위·변환식·장비만 비어 보입니다.
+              {summarizeDBErr(dbErr).map((s, i) => (
+                <div key={i}>· {s}</div>
+              ))}
+              <details style={{ marginTop: 6 }}>
+                <summary>오류 원문 보기</summary>
+                <div className="mono" style={{ fontSize: 11 }}>{dbErr}</div>
+              </details>
+              <button className="btn btn-xs" style={{ marginTop: 6 }} disabled={dbBusy} onClick={() => connectDB(selId)}>
+                {dbBusy ? "연결 중…" : "MariaDB 다시 연결"}
+              </button>
+            </div>
+          )}
         </div>
 
-        {isDB ? (
-          <div className="col" style={{ gridColumn: "span 2" }}>
-            <div className="col-head">
-              <span className="grow">MariaDB</span>
-            </div>
-            {connected && dbInfo ? (
-              <DBInfoView info={dbInfo} />
-            ) : (
-              <div className="empty">연결 후 사용할 수 있습니다.</div>
-            )}
-          </div>
-        ) : (
-        <>
         {/* ---- middle: key browser ---- */}
         <div className="col">
           <div className="col-head">
@@ -890,6 +969,10 @@ export default function App() {
               selKey={selKey}
               meta={meta}
               value={value}
+              cp={cpInfo[cpIdOf(value?.decoded)]}
+              cpErr={cpErr}
+              hasDB={hasDB(selProfile)}
+              dbReady={!!dbInfo}
               showDecoded={showDecoded}
               setShowDecoded={setShowDecoded}
               valErr={valErr}
@@ -922,16 +1005,26 @@ export default function App() {
                   const rows = rItems.map((it: Any) => {
                     const f: Any = {};
                     (it.decoded?.fields ?? []).forEach((kv: Any) => (f[kv.field] = kv.value));
-                    return { it, f };
+                    return { it, f, c: cpInfo[cpIdOf(it.decoded)] };
                   });
+                  const withDB = rows.some((r: Any) => r.c);
+                  const db = (i: number) => (r: Any) => (r.c ? cpRows(r.c)[i][1] : r.c === null ? "(DB 에 없음)" : "");
                   // 전치 뷰의 행 정의: [필드명, 값 접근자, 셀 클래스, 아웃라이어 하이라이트 여부]
                   // id·raw는 열마다 고유하므로 하이라이트 대상 아님(전체가 튀어 노이즈).
                   const fieldDefs: [string, (r: Any) => string, string, boolean][] = [
                     ["번호", (r) => r.f.id ?? "", "", false],
+                    ...(withDB ? [["포인트 이름", db(0), "", false] as [string, (r: Any) => string, string, boolean]] : []),
                     ["표시값", (r) => r.f.formatted ?? "", "", true],
                     ["시각", (r) => r.f.timestamp ?? "", "mono", true],
                     ["변환된 값", (r) => r.f.converted ?? r.f.raw ?? "", "", true],
-                    ["저장된 그대로", (r) => (r.it.exists ? r.it.value : missingLabel(r.it)), "mono", false],
+                    ...(withDB
+                      ? ([
+                          ["단위", db(1), "", true],
+                          ["변환식", db(2), "mono", true],
+                          ["장비", db(3), "", true],
+                        ] as [string, (r: Any) => string, string, boolean][])
+                      : []),
+                    ["저장된 그대로", (r) => (r.it.exists ? r.it.value : missingLabel(r.it)), "mono cell-1line", false],
                   ];
                   return (
                     <>
@@ -945,23 +1038,32 @@ export default function App() {
                           </span>
                         )}
                         <span className="grow" />
-                        <span className="hint-text">{rItems.length}건 · 시각은 이 PC 시간 ({tzLabel()})</span>
+                        <span className="hint-text">
+                          {rItems.length}건 · 시각은 이 PC 시간 ({tzLabel()})
+                          {withDB && " · 이름·단위·변환식·장비는 MariaDB"}
+                        </span>
                       </div>
                       <div style={{ overflow: "auto" }}>
                         {!rPivot ? (
                           <table className="result-table">
                             <thead>
-                              <tr><th>키</th><th>번호</th><th>표시값</th><th>시각</th><th>변환된 값</th><th>저장된 그대로</th></tr>
+                              <tr>
+                                <th>키</th>
+                                {fieldDefs.map(([label]) => <th key={label}>{label}</th>)}
+                              </tr>
                             </thead>
                             <tbody>
-                              {rows.map(({ it, f }: Any) => (
-                                <tr key={it.key} className={it.exists ? "" : "row-missing"}>
-                                  <td className="mono">{it.key}</td>
-                                  <td>{f.id ?? ""}</td>
-                                  <td>{f.formatted ?? ""}</td>
-                                  <td className="mono">{f.timestamp ?? ""}</td>
-                                  <td>{f.converted ?? f.raw ?? ""}</td>
-                                  <td className="mono cell-1line" title={it.exists ? it.value : ""}>{it.exists ? it.value : missingLabel(it)}</td>
+                              {rows.map((r: Any) => (
+                                <tr key={r.it.key} className={r.it.exists ? "" : "row-missing"}>
+                                  <td className="mono">{r.it.key}</td>
+                                  {fieldDefs.map(([label, get, cls]) => {
+                                    const v = get(r);
+                                    return (
+                                      <td key={label} className={cls || undefined} title={cls.includes("cell-1line") ? v : undefined}>
+                                        {v}
+                                      </td>
+                                    );
+                                  })}
                                 </tr>
                               ))}
                             </tbody>
@@ -1093,8 +1195,6 @@ export default function App() {
             </div>
           )}
         </div>
-        </>
-        )}
       </div>
 
       {confirmOpen && (
@@ -1168,37 +1268,15 @@ export default function App() {
 }
 
 // ---------------- Banner ----------------
-function Banner({ topo, connected, isDB, dbInfo, readOnly, profileName, updateInfo, applyingMsg, onApplyUpdate }: Any) {
+function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profileName, updateInfo, applyingMsg, onApplyUpdate }: Any) {
   const master = topo?.master;
-  const g = dbInfo?.galera;
   const replicas = topo?.replicas ?? [];
   const sentinels = topo?.sentinels ?? [];
   return (
     <div className="banner">
       <span className="title">REDIS CLIENT</span>
       {profileName && <span className="topo-sub">{profileName}</span>}
-      {isDB ? (
-        connected && dbInfo ? (
-          <>
-            <div className="topo-item" title="앱이 지금 붙어 있는 MariaDB 서버입니다.">
-              <span className="topo-dot dot-up" />
-              <span className="badge badge-db">MARIADB</span>
-              <b className="mono">{dbInfo.addr}</b>
-              <span className="topo-sub">{dbInfo.hostname} · {dbInfo.version}</span>
-            </div>
-            {g && (
-              <span
-                className={g.localState === "Synced" && g.clusterStatus === "Primary" ? "topo-sub" : "topo-warn"}
-                title={"연결할 때 이 서버가 알려 준 Galera 클러스터 상태입니다.\n평소 값은 Synced · Primary 입니다."}
-              >
-                Galera {g.clusterSize}대 · {g.localState} · {g.clusterStatus}
-              </span>
-            )}
-          </>
-        ) : (
-          <span className="topo-sub">연결 안 됨</span>
-        )
-      ) : connected && master ? (
+      {connected && master ? (
         <>
           <div className="topo-item" title="앱이 직접 접속해 마스터임을 확인했습니다. 읽기와 쓰기는 모두 여기로 갑니다.">
             <span className="topo-dot dot-up" />
@@ -1236,6 +1314,7 @@ function Banner({ topo, connected, isDB, dbInfo, readOnly, profileName, updateIn
           {(topo.warnings ?? []).length > 0 && (
             <span className="topo-warn">⚠ {(topo.warnings ?? []).join(" / ")}</span>
           )}
+          {hasDB && <DBBadge info={dbInfo} err={dbErr} busy={dbBusy} />}
         </>
       ) : (
         <span className="topo-sub">{connected ? "마스터 탐색 중…" : "연결 안 됨"}</span>
@@ -1319,7 +1398,7 @@ function SentinelBox({ topo, sentinels }: Any) {
 }
 
 // ---------------- ValueView ----------------
-function ValueView({ selKey, meta, value, showDecoded, setShowDecoded, valErr, readAt, connected, masterAddr, onRefresh }: Any) {
+function ValueView({ selKey, meta, value, cp, cpErr, hasDB, dbReady, showDecoded, setShowDecoded, valErr, readAt, connected, masterAddr, onRefresh }: Any) {
   if (valErr) return <div className="err-text">{valErr}</div>;
   if (!selKey) return <div className="empty">키를 선택하면 값이 표시됩니다.</div>;
   if (!value) return <div className="empty">불러오는 중…</div>;
@@ -1432,8 +1511,21 @@ function ValueView({ selKey, meta, value, showDecoded, setShowDecoded, valErr, r
                     </td>
                   </tr>
                 ))}
+                {cp &&
+                  cpRows(cp).map(([k, v]) => (
+                    <tr key={k} className="db-row">
+                      <td className="k">{k}</td>
+                      <td className="v mono">{v}</td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
+            {cp === null && <div className="hint-text">MariaDB 에 이 번호의 포인트가 없습니다.</div>}
+            {cpErr && <div className="warn-text">MariaDB 에서 포인트 정보를 읽지 못했습니다: {cpErr}</div>}
+            {!hasDB && (
+              <div className="hint-text">프로필에 MariaDB 를 넣으면 포인트 이름·단위·변환식·장비가 여기에 함께 보여요. (프로필 수정)</div>
+            )}
+            {hasDB && !dbReady && <div className="hint-text">MariaDB 가 연결되면 포인트 이름·단위·변환식·장비가 함께 보여요.</div>}
           </>
         )}
         {decoded && decoded.fields && !showDecoded && (
@@ -1488,44 +1580,29 @@ function ValueView({ selKey, meta, value, showDecoded, setShowDecoded, valErr, r
   );
 }
 
-// ---------------- DBInfoView ----------------
-// What the MariaDB connection reached. Query features land here later.
-function DBInfoView({ info }: Any) {
+// ---------------- DBBadge ----------------
+// The MariaDB login next to Redis, in the banner. Details sit in the tooltip.
+function DBBadge({ info, err, busy }: Any) {
+  if (busy) return <span className="topo-sub">MariaDB 연결 중…</span>;
+  if (err) return <span className="topo-warn" title={err}>⚠ MariaDB 연결 안 됨</span>;
+  if (!info) return null;
   const g = info.galera;
-  const rows: [string, string][] = [
-    ["접속한 서버", info.addr],
-    ["서버 이름", info.hostname],
-    ["버전", info.version],
-    ["계정", info.user],
-    ["기본 데이터베이스", info.database || "(지정 안 함)"],
-    ["쓰기", info.readOnly ? "막힘 — 읽기 전용 프로필이라 이 앱에서는 읽기만 합니다" : "가능 — 프로필에서 읽기 전용을 껐습니다"],
+  const lines = [
+    `접속한 서버 ${info.addr} (${info.hostname})`,
+    `버전 ${info.version}`,
+    `계정 ${info.user} · 데이터베이스 ${info.database || "-"}`,
+    "checkpoint 의 이름·단위·변환식·장비를 읽어 옵니다. 이 앱은 DB 를 읽기만 합니다.",
   ];
-  if (info.serverReadOnly) rows.push(["서버 설정", "read_only 켜짐 (서버 자체가 쓰기를 막고 있음)"]);
-  if (g) {
-    rows.push(["Galera 클러스터", `${g.clusterName || "-"} · ${g.clusterSize}대 · ${g.clusterStatus}`]);
-    rows.push(["이 서버 상태", `${g.nodeName || "-"} · ${g.localState}${g.ready ? "" : " · 요청 받을 준비 안 됨"}`]);
-  }
-  rows.push(["연결 시각", new Date(info.connectedAt).toLocaleString()]);
+  if (info.serverReadOnly) lines.push("서버 read_only 켜짐");
+  if (g) lines.push(`Galera ${g.clusterName || "-"} · ${g.clusterSize}대 · ${g.localState} · ${g.clusterStatus}${g.ready ? "" : " · 요청 받을 준비 안 됨"}`);
+  (info.skipped ?? []).forEach((x: string) => lines.push("응답 없어 건너뜀: " + x));
+  const healthy = !g || (g.localState === "Synced" && g.clusterStatus === "Primary");
   return (
-    <div className="col-scroll">
-      <div className="panel">
-        <table className="kv-table">
-          <tbody>
-            {rows.map(([k, v]) => (
-              <tr key={k}><td className="k">{k}</td><td className="v mono">{v}</td></tr>
-            ))}
-          </tbody>
-        </table>
-        {(info.skipped ?? []).length > 0 && (
-          <div className="hint-text">
-            앞 순서의 서버는 응답하지 않아 건너뛰었습니다:
-            {info.skipped.map((s: string, i: number) => (
-              <div key={i} className="mono" style={{ fontSize: 11 }}>· {s}</div>
-            ))}
-          </div>
-        )}
-        <div className="hint-text">MariaDB 는 지금 연결만 됩니다. 조회 기능은 이어서 추가됩니다.</div>
-      </div>
+    <div className="topo-item" title={lines.join("\n")}>
+      <span className={"topo-dot " + (healthy ? "dot-up" : "dot-down")} />
+      <span className="badge badge-db">MARIADB</span>
+      <span className="mono">{info.addr}</span>
+      {g && !healthy && <span className="topo-warn">Galera {g.localState} · {g.clusterStatus}</span>}
     </div>
   );
 }
@@ -1535,7 +1612,6 @@ function DBInfoView({ info }: Any) {
 // node/alias fields never gets clobbered by a round-trip through the array form.
 function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
   const p: Profile = initial;
-  const [kind, setKind] = useState(p.kind === "mariadb" ? "mariadb" : "redis");
   const [name, setName] = useState(p.name);
   const [nodesText, setNodesText] = useState((p.nodes || []).join(", "));
   const [redisPort, setRedisPort] = useState(String(p.redisPort || 5000));
@@ -1549,36 +1625,16 @@ function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
       .join("\n")
   );
   const [readOnly, setReadOnly] = useState(!!p.readOnly);
-  const [dbPort, setDbPort] = useState(String(p.dbPort || 3306));
   const [dbUser, setDbUser] = useState(p.dbUser || "");
-  const [database, setDatabase] = useState(p.database || "");
+  const [dbPassword, setDbPassword] = useState(p.dbPassword || "");
+  const [database, setDatabase] = useState(p.database || "liz");
+  const [dbPort, setDbPort] = useState(String(p.dbPort || 3306));
+  const [dbNodesText, setDbNodesText] = useState((p.dbNodes || []).join(", "));
 
   function submit() {
     const nodes = nodesText.split(/[\s,]+/).filter(Boolean);
     if (!name.trim()) {
       alert("이름을 입력하세요.");
-      return;
-    }
-    if (kind === "mariadb") {
-      if (nodes.length === 0) {
-        alert("MariaDB 서버 IP 를 입력하세요.");
-        return;
-      }
-      if (!dbUser.trim()) {
-        alert("사용자를 입력하세요.");
-        return;
-      }
-      onSave({
-        ...p,
-        kind,
-        name: name.trim(),
-        nodes,
-        dbPort: parseInt(dbPort || "0", 10) || 3306,
-        dbUser: dbUser.trim(),
-        database: database.trim(),
-        password,
-        readOnly,
-      });
       return;
     }
     if (nodes.length === 0) {
@@ -1596,7 +1652,6 @@ function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
     });
     onSave({
       ...p,
-      kind,
       name: name.trim(),
       nodes,
       redisPort: parseInt(redisPort || "0", 10) || 5000,
@@ -1606,6 +1661,11 @@ function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
       sentinelPassword,
       aliases,
       readOnly,
+      dbUser: dbUser.trim(),
+      dbPassword,
+      database: database.trim() || "liz",
+      dbPort: parseInt(dbPort || "0", 10) || 3306,
+      dbNodes: dbNodesText.split(/[\s,]+/).filter(Boolean),
     });
   }
 
@@ -1618,51 +1678,12 @@ function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
         </div>
         <div className="modal-body">
           <div className="form-grid" style={{ padding: 0 }}>
-            {p.id ? (
-              <div className="hint-text">종류: {kind === "mariadb" ? "MariaDB" : "Redis-Sentinel"}</div>
-            ) : (
-              <div className="kind-pick">
-                <span>종류</span>
-                <button className={"btn btn-xs" + (kind === "redis" ? " btn-primary" : "")} onClick={() => setKind("redis")}>
-                  Redis-Sentinel
-                </button>
-                <button className={"btn btn-xs" + (kind === "mariadb" ? " btn-primary" : "")} onClick={() => setKind("mariadb")}>
-                  MariaDB
-                </button>
-              </div>
-            )}
-            {kind === "mariadb" ? (
-              <>
-                <div className="hint-text">MariaDB 에 연결합니다. * 는 꼭 넣어야 하는 칸입니다.</div>
-                <label>이름 *<input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: liz 운영 DB" /></label>
-                <label>
-                  MariaDB 서버 IP * (여러 개면 쉼표로 — 앞에서부터 접속해 보고 응답하는 서버에 붙어요)
-                  <input
-                    className="mono"
-                    value={nodesText}
-                    onChange={(e) => setNodesText(e.target.value)}
-                    placeholder="예: 172.17.64.133"
-                  />
-                </label>
-                <div className="row2">
-                  <label>포트 (기본 3306)<input value={dbPort} onChange={(e) => setDbPort(e.target.value)} /></label>
-                  <label>데이터베이스 (비워도 됨 — Liz 는 liz)<input className="mono" value={database} onChange={(e) => setDatabase(e.target.value)} placeholder="liz" /></label>
-                </div>
-                <div className="row2">
-                  <label>사용자 *<input className="mono" value={dbUser} onChange={(e) => setDbUser(e.target.value)} placeholder="예: root" /></label>
-                  <label>비밀번호<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-                </div>
-                <label className="chk">
-                  <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
-                  읽기 전용 (이 앱이 보내는 문장은 쓰기가 막힘 — 기본 켜짐)
-                </label>
-              </>
-            ) : (
-            <>
-            <div className="hint-text">Sentinel 구성(Liz 표준)에 연결합니다. * 는 꼭 넣어야 하는 칸입니다.</div>
-            <label>이름 *<input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: liz 운영" /></label>
+            <div className="hint-text">Liz 환경 하나 = 프로필 하나. * 는 꼭 넣어야 하는 칸입니다.</div>
+            <label>이름 *<input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: daniell" /></label>
+
+            <div className="form-section">Redis-Sentinel</div>
             <label>
-              Redis-Sentinel 서버 IP * (하나만 넣으세요 — 연결하면 나머지 서버를 찾아 여기에 저장해요)
+              서버 IP * (하나만 넣으세요 — 연결하면 나머지 서버를 찾아 여기에 저장해요)
               <input
                 className="mono"
                 value={nodesText}
@@ -1685,8 +1706,28 @@ function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
               <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
               읽기 전용 (쓰기 탭 잠금 — 기본 켜짐)
             </label>
-            </>
-            )}
+
+            <div className="form-section">MariaDB — checkpoint 풀이용 (선택)</div>
+            <div className="hint-text">
+              넣으면 checkpoint 값 옆에 포인트 이름·단위·변환식·장비가 보여요. 비워 두면 Redis 만 연결해요. DB 는 읽기만 합니다.
+            </div>
+            <div className="row2">
+              <label>사용자<input className="mono" value={dbUser} onChange={(e) => setDbUser(e.target.value)} placeholder="예: root" /></label>
+              <label>비밀번호<input type="password" value={dbPassword} onChange={(e) => setDbPassword(e.target.value)} /></label>
+            </div>
+            <div className="row2">
+              <label>데이터베이스 (Liz 는 liz)<input className="mono" value={database} onChange={(e) => setDatabase(e.target.value)} /></label>
+              <label>포트 (기본 3306)<input value={dbPort} onChange={(e) => setDbPort(e.target.value)} /></label>
+            </div>
+            <label>
+              MariaDB 서버 IP (비워 두면 Redis 서버와 같은 IP 로 붙어요)
+              <input
+                className="mono"
+                value={dbNodesText}
+                onChange={(e) => setDbNodesText(e.target.value)}
+                placeholder="보통 비워 둠"
+              />
+            </label>
           </div>
         </div>
         <div className="modal-foot">
