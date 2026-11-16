@@ -19,7 +19,7 @@ Liz Redis-Sentinel 데스크톱 클라이언트 (Wails + Go + React).
   `device:*` 해시(`interface.N.*` 필드를 인터페이스별로 그룹핑)를 구조화해서 보여준다. "원본/디코딩" 토글.
 - **MariaDB 함께 로그인 (checkpoint 풀이)** — 프로필 하나에 Redis 와 MariaDB 계정을 같이 넣는다(MariaDB 는 선택).
   연결하면 Redis 다음에 MariaDB 도 붙고(서버 IP 를 비우면 Redis 서버의 3306), checkpoint 값 아래와 범위 조회 표에
-  포인트 이름·단위·변환식·장비명을 `checkpoint`/`device` 테이블에서 읽어 붙인다. DB 는 항상 읽기 전용 세션
+  디바이스명·포인트명·measure·변환식을 `checkpoint`/`device` 테이블에서 읽어 붙인다. DB 는 항상 읽기 전용 세션
   (`tx_read_only=1`)이고, MariaDB 가 실패해도 Redis 는 그대로 쓴다. 예전의 MariaDB 전용 프로필은 처음 켤 때
   같은 서버(또는 같은 /24 에서 끝자리 4 이내로 가장 가까운) Redis 프로필로 자동으로 합쳐진다.
 - **가드된 쓰기** — SET/HSET/MSET(배치)/EXPIRE/DEL, 마스터로만 전송. 프로필 **읽기전용 토글 기본 ON**,
