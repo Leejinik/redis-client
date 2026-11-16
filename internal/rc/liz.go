@@ -68,7 +68,9 @@ type Decoded struct {
 
 // DecodeString decodes a `checkpoint:*` value:
 //
-//	checkpoint:<id>                -> id ║ formatted ║ ts_ms ║ raw
+//	checkpoint:<id>                -> id ║ formatted ║ ts_ms ║ converted
+//	  (converted = the device reading after the point's convert_expression,
+//	   e.g. x*2 stores 246.0 for 123 — not the device's original number)
 //	checkpoint:<id>:current_uptime -> id ║ ts_ms ║ raw
 //
 // Returns nil if the key/value isn't a recognized checkpoint string.
@@ -86,7 +88,7 @@ func DecodeString(key, val string) *Decoded {
 	case uptime && len(parts) == 3:
 		d.Fields = []KV{{Field: "id", Value: parts[0]}, {Field: "timestamp", Value: humanMs(parts[1])}, {Field: "raw", Value: parts[2]}}
 	case !uptime && len(parts) == 4:
-		d.Fields = []KV{{Field: "id", Value: parts[0]}, {Field: "formatted", Value: parts[1]}, {Field: "timestamp", Value: humanMs(parts[2])}, {Field: "raw", Value: parts[3]}}
+		d.Fields = []KV{{Field: "id", Value: parts[0]}, {Field: "formatted", Value: parts[1]}, {Field: "timestamp", Value: humanMs(parts[2])}, {Field: "converted", Value: parts[3]}}
 	case len(parts) == 3:
 		d.Fields = []KV{{Field: "id", Value: parts[0]}, {Field: "timestamp", Value: humanMs(parts[1])}, {Field: "raw", Value: parts[2]}}
 	default:

@@ -87,7 +87,9 @@ const STATUS_TABLE =
 
 // checkpoint value parts: stable backend keys -> on-screen names (same names in
 // the value tab and the range table).
-const CP_LABEL: Record<string, string> = { id: "번호", formatted: "표시값", timestamp: "시각", raw: "원래값" };
+// "converted" = 장비 값에 변환식을 적용한 값(장비 원래 숫자가 아님). current_uptime 키의
+// 마지막 칸은 아직 뜻을 확인하지 않아 "원래값" 그대로 둔다.
+const CP_LABEL: Record<string, string> = { id: "번호", formatted: "표시값", timestamp: "시각", converted: "변환된 값", raw: "원래값" };
 
 // tzLabel renders this PC's UTC offset, e.g. "UTC+09:00". Decoded times use the
 // PC's zone, not the server's.
@@ -928,7 +930,7 @@ export default function App() {
                     ["번호", (r) => r.f.id ?? "", "", false],
                     ["표시값", (r) => r.f.formatted ?? "", "", true],
                     ["시각", (r) => r.f.timestamp ?? "", "mono", true],
-                    ["원래값", (r) => r.f.raw ?? "", "", true],
+                    ["변환된 값", (r) => r.f.converted ?? r.f.raw ?? "", "", true],
                     ["저장된 그대로", (r) => (r.it.exists ? r.it.value : missingLabel(r.it)), "mono", false],
                   ];
                   return (
@@ -949,7 +951,7 @@ export default function App() {
                         {!rPivot ? (
                           <table className="result-table">
                             <thead>
-                              <tr><th>키</th><th>번호</th><th>표시값</th><th>시각</th><th>원래값</th><th>저장된 그대로</th></tr>
+                              <tr><th>키</th><th>번호</th><th>표시값</th><th>시각</th><th>변환된 값</th><th>저장된 그대로</th></tr>
                             </thead>
                             <tbody>
                               {rows.map(({ it, f }: Any) => (
@@ -958,7 +960,7 @@ export default function App() {
                                   <td>{f.id ?? ""}</td>
                                   <td>{f.formatted ?? ""}</td>
                                   <td className="mono">{f.timestamp ?? ""}</td>
-                                  <td>{f.raw ?? ""}</td>
+                                  <td>{f.converted ?? f.raw ?? ""}</td>
                                   <td className="mono cell-1line" title={it.exists ? it.value : ""}>{it.exists ? it.value : missingLabel(it)}</td>
                                 </tr>
                               ))}
