@@ -101,16 +101,45 @@ const STATUS_TABLE =
 // the value tab and the range table).
 // "converted" = 장비 값에 변환식을 적용한 값(장비 원래 숫자가 아님). current_uptime 키의
 // 마지막 칸은 아직 뜻을 확인하지 않아 "원래값" 그대로 둔다.
-const CP_LABEL: Record<string, string> = { id: "checkpoint_id", formatted: "value", timestamp: "수집시간", converted: "raw_data", raw: "원래값" };
+const CP_LABEL: Record<string, string> = { id: "포인트 아이디", formatted: "value", timestamp: "수집시간", converted: "raw_data", raw: "원래값" };
 
-// cpRows: the MariaDB rows shown under a checkpoint value (and as range columns)
-function cpRows(c: Any): [string, string][] {
-  return [
-    ["포인트 이름", c.name || "-"],
-    ["단위", c.measure || "(없음)"],
-    ["변환식", c.convert || "-"],
-    ["장비명", c.deviceId ? `${c.deviceName || "(DB 에 없음)"} · ${c.deviceId}` : "-"],
-  ];
+// Checkpoint rows in reading order (logan님 11-16): where it is and what it is,
+// then the Redis value, then how to read it. "@" keys come from MariaDB.
+const CP_ORDER = ["@device", "@name", "id", "timestamp", "formatted", "converted", "raw", "@measure", "@convert"];
+const DB_LABEL: Record<string, string> = { "@device": "장비명", "@name": "포인트 이름", "@measure": "단위", "@convert": "변환식" };
+
+// cpDB: one MariaDB value of a checkpoint row (internal/mdb.CheckpointInfo)
+function cpDB(c: Any, key: string): string {
+  switch (key) {
+    case "@device":
+      return c.deviceId ? `${c.deviceName || "(DB 에 없음)"} · ${c.deviceId}` : "-";
+    case "@name":
+      return c.name || "-";
+    case "@measure":
+      return c.measure || "(없음)";
+    case "@convert":
+      return c.convert || "-";
+  }
+  return "";
+}
+
+// cpView: decoded Redis parts + MariaDB row, in CP_ORDER. Unknown parts (an
+// unexpected field count) keep their place at the end.
+function cpView(decoded: Any, cp: Any): { key: string; label: string; value: string; db: boolean }[] {
+  const byField: Record<string, string> = {};
+  (decoded.fields ?? []).forEach((kv: Any) => (byField[kv.field] = kv.value));
+  const out: { key: string; label: string; value: string; db: boolean }[] = [];
+  CP_ORDER.forEach((k) => {
+    if (k.startsWith("@")) {
+      if (cp) out.push({ key: k, label: DB_LABEL[k], value: cpDB(cp, k), db: true });
+    } else if (k in byField) {
+      out.push({ key: k, label: CP_LABEL[k] || k, value: byField[k], db: false });
+    }
+  });
+  (decoded.fields ?? []).forEach((kv: Any) => {
+    if (!CP_ORDER.includes(kv.field)) out.push({ key: kv.field, label: kv.field, value: kv.value, db: false });
+  });
+  return out;
 }
 
 // tzLabel renders this PC's UTC offset, e.g. "UTC+09:00". Decoded times use the
@@ -1008,21 +1037,27 @@ export default function App() {
                     return { it, f, c: cpInfo[cpIdOf(it.decoded)] };
                   });
                   const withDB = rows.some((r: Any) => r.c);
-                  const db = (i: number) => (r: Any) => (r.c ? cpRows(r.c)[i][1] : r.c === null ? "(DB 에 없음)" : "");
+                  const db = (k: string) => (r: Any) => (r.c ? cpDB(r.c, k) : r.c === null ? "(DB 에 없음)" : "");
+                  type Def = [string, (r: Any) => string, string, boolean];
                   // 전치 뷰의 행 정의: [필드명, 값 접근자, 셀 클래스, 아웃라이어 하이라이트 여부]
                   // id·raw는 열마다 고유하므로 하이라이트 대상 아님(전체가 튀어 노이즈).
-                  const fieldDefs: [string, (r: Any) => string, string, boolean][] = [
-                    ["checkpoint_id", (r) => r.f.id ?? "", "", false],
-                    ...(withDB ? [["포인트 이름", db(0), "", false] as [string, (r: Any) => string, string, boolean]] : []),
-                    ["value", (r) => r.f.formatted ?? "", "", true],
+                  // 순서는 값 탭과 같다(CP_ORDER): 장비명·포인트 이름 → Redis 값 → 단위·변환식
+                  const fieldDefs: Def[] = [
+                    ...(withDB
+                      ? ([
+                          ["장비명", db("@device"), "", true],
+                          ["포인트 이름", db("@name"), "", false],
+                        ] as Def[])
+                      : []),
+                    ["포인트 아이디", (r) => r.f.id ?? "", "", false],
                     ["수집시간", (r) => r.f.timestamp ?? "", "mono", true],
+                    ["value", (r) => r.f.formatted ?? "", "", true],
                     ["raw_data", (r) => r.f.converted ?? r.f.raw ?? "", "", true],
                     ...(withDB
                       ? ([
-                          ["단위", db(1), "", true],
-                          ["변환식", db(2), "mono", true],
-                          ["장비명", db(3), "", true],
-                        ] as [string, (r: Any) => string, string, boolean][])
+                          ["단위", db("@measure"), "", true],
+                          ["변환식", db("@convert"), "mono", true],
+                        ] as Def[])
                       : []),
                     ["저장된 그대로", (r) => (r.it.exists ? r.it.value : missingLabel(r.it)), "mono cell-1line", false],
                   ];
@@ -1040,7 +1075,7 @@ export default function App() {
                         <span className="grow" />
                         <span className="hint-text">
                           {rItems.length}건 · 시각은 이 PC 시간 ({tzLabel()})
-                          {withDB && " · 이름·단위·변환식·장비명는 MariaDB"}
+                          {withDB && " · 이름·단위·변환식·장비명은 MariaDB"}
                         </span>
                       </div>
                       <div style={{ overflow: "auto" }}>
@@ -1404,7 +1439,6 @@ function ValueView({ selKey, meta, value, cp, cpErr, hasDB, dbReady, showDecoded
   if (!value) return <div className="empty">불러오는 중…</div>;
 
   const decoded = value.decoded;
-  const cpField = (kv: Any) => CP_LABEL[kv.field] || kv.field;
   return (
     <div className={"col-scroll" + (connected ? "" : " stale")}>
       {meta && (
@@ -1502,30 +1536,23 @@ function ValueView({ selKey, meta, value, cp, cpErr, hasDB, dbReady, showDecoded
             <div className="hint-line mono">저장된 문자열 {value.string}</div>
             <table className="kv-table">
               <tbody>
-                {decoded.fields.map((kv: Any, i: number) => (
-                  <tr key={i}>
-                    <td className="k">{cpField(kv)}</td>
+                {cpView(decoded, cp).map((r) => (
+                  <tr key={r.key} className={r.db ? "db-row" : ""}>
+                    <td className="k">{r.label}</td>
                     <td className="v mono">
-                      {kv.value}
-                      {kv.field === "timestamp" && <span className="hint-text"> · 이 PC 시간 ({tzLabel()})</span>}
+                      {r.value}
+                      {r.key === "timestamp" && <span className="hint-text"> · 이 PC 시간 ({tzLabel()})</span>}
                     </td>
                   </tr>
                 ))}
-                {cp &&
-                  cpRows(cp).map(([k, v]) => (
-                    <tr key={k} className="db-row">
-                      <td className="k">{k}</td>
-                      <td className="v mono">{v}</td>
-                    </tr>
-                  ))}
               </tbody>
             </table>
             {cp === null && <div className="hint-text">MariaDB 에 이 번호의 포인트가 없습니다.</div>}
             {cpErr && <div className="warn-text">MariaDB 에서 포인트 정보를 읽지 못했습니다: {cpErr}</div>}
             {!hasDB && (
-              <div className="hint-text">프로필에 MariaDB 를 넣으면 포인트 이름·단위·변환식·장비명가 여기에 함께 보여요. (프로필 수정)</div>
+              <div className="hint-text">프로필에 MariaDB 를 넣으면 포인트 이름·단위·변환식·장비명이 여기에 함께 보여요. (프로필 수정)</div>
             )}
-            {hasDB && !dbReady && <div className="hint-text">MariaDB 가 연결되면 포인트 이름·단위·변환식·장비명가 함께 보여요.</div>}
+            {hasDB && !dbReady && <div className="hint-text">MariaDB 가 연결되면 포인트 이름·단위·변환식·장비명이 함께 보여요.</div>}
           </>
         )}
         {decoded && decoded.fields && !showDecoded && (
@@ -1591,7 +1618,7 @@ function DBBadge({ info, err, busy }: Any) {
     `접속한 서버 ${info.addr} (${info.hostname})`,
     `버전 ${info.version}`,
     `계정 ${info.user} · 데이터베이스 ${info.database || "-"}`,
-    "checkpoint 의 이름·단위·변환식·장비명를 읽어 옵니다. 이 앱은 DB 를 읽기만 합니다.",
+    "checkpoint 의 이름·단위·변환식·장비명을 읽어 옵니다. 이 앱은 DB 를 읽기만 합니다.",
   ];
   if (info.serverReadOnly) lines.push("서버 read_only 켜짐");
   if (g) lines.push(`Galera ${g.clusterName || "-"} · ${g.clusterSize}대 · ${g.localState} · ${g.clusterStatus}${g.ready ? "" : " · 요청 받을 준비 안 됨"}`);
@@ -1709,7 +1736,7 @@ function ProfileModal({ initial, onSave, onCancel, busy }: Any) {
 
             <div className="form-section">MariaDB — checkpoint 풀이용 (선택)</div>
             <div className="hint-text">
-              넣으면 checkpoint 값 옆에 포인트 이름·단위·변환식·장비명가 보여요. 비워 두면 Redis 만 연결해요. DB 는 읽기만 합니다.
+              넣으면 checkpoint 값 옆에 포인트 이름·단위·변환식·장비명이 보여요. 비워 두면 Redis 만 연결해요. DB 는 읽기만 합니다.
             </div>
             <div className="row2">
               <label>사용자<input className="mono" value={dbUser} onChange={(e) => setDbUser(e.target.value)} placeholder="예: root" /></label>
