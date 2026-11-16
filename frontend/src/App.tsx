@@ -101,7 +101,7 @@ const STATUS_TABLE =
 // the value tab and the range table).
 // "converted" = 장비 값에 변환식을 적용한 값(장비 원래 숫자가 아님). current_uptime 키의
 // 마지막 칸은 아직 뜻을 확인하지 않아 "원래값" 그대로 둔다.
-const CP_LABEL: Record<string, string> = { id: "checkpoint_id", formatted: "raw_data", timestamp: "수집시간", converted: "value", raw: "원래값" };
+const CP_LABEL: Record<string, string> = { id: "checkpoint_id", formatted: "value", timestamp: "수집시간", converted: "raw_data", raw: "원래값" };
 
 // cpRows: the MariaDB rows shown under a checkpoint value (and as range columns)
 function cpRows(c: Any): [string, string][] {
@@ -1014,9 +1014,9 @@ export default function App() {
                   const fieldDefs: [string, (r: Any) => string, string, boolean][] = [
                     ["checkpoint_id", (r) => r.f.id ?? "", "", false],
                     ...(withDB ? [["포인트 이름", db(0), "", false] as [string, (r: Any) => string, string, boolean]] : []),
-                    ["raw_data", (r) => r.f.formatted ?? "", "", true],
+                    ["value", (r) => r.f.formatted ?? "", "", true],
                     ["수집시간", (r) => r.f.timestamp ?? "", "mono", true],
-                    ["value", (r) => r.f.converted ?? r.f.raw ?? "", "", true],
+                    ["raw_data", (r) => r.f.converted ?? r.f.raw ?? "", "", true],
                     ...(withDB
                       ? ([
                           ["단위", db(1), "", true],

@@ -15,7 +15,7 @@ Liz Redis-Sentinel 데스크톱 클라이언트 (Wails + Go + React).
   정확한 키(glob 문자 없음)는 `SCAN` 대신 `TYPE`로 즉시 조회. 백엔드는 매칭이 한 페이지분
   모일 때까지(또는 키스페이스 끝까지) 내부적으로 `SCAN`을 이어 돌려, 희소 패턴도 빈 페이지로
   끊기지 않는다.
-- **Liz 디코딩** — `checkpoint:*` 문자열(`checkpoint_id║raw_data║수집시간ms║value`, 구분자 U+2551. value 는 장비 원래 숫자가 아니라 변환식을 적용한 값)과
+- **Liz 디코딩** — `checkpoint:*` 문자열(`checkpoint_id║value║수집시간ms║raw_data`, 구분자 U+2551. raw_data 는 장비 원래 숫자가 아니라 변환식을 적용한 값)과
   `device:*` 해시(`interface.N.*` 필드를 인터페이스별로 그룹핑)를 구조화해서 보여준다. "원본/디코딩" 토글.
 - **MariaDB 함께 로그인 (checkpoint 풀이)** — 프로필 하나에 Redis 와 MariaDB 계정을 같이 넣는다(MariaDB 는 선택).
   연결하면 Redis 다음에 MariaDB 도 붙고(서버 IP 를 비우면 Redis 서버의 3306), checkpoint 값 아래와 범위 조회 표에
