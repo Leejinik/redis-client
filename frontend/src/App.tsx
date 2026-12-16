@@ -20,6 +20,7 @@ import {
   AutoUpdate,
   CheckForUpdate,
   ApplyUpdate,
+  UpdateInstallSupported,
   GetPendingReleaseNotes,
   MarkReleaseNotesSeen,
 } from "../wailsjs/go/main/App";
@@ -29,6 +30,12 @@ import { EventsOn } from "../wailsjs/runtime";
 // autoApplyFired guards the mount-once startup update flow against React 18
 // StrictMode's double-invoke; it lives at module scope so it survives remounts.
 let autoApplyFired = false;
+
+// If the app is still alive this long after "installing…" was shown, quitting
+// was blocked (the installer waits 30 s, then gives up without changing
+// anything) — the backend allows another try after the same 45 s.
+const INSTALL_STUCK_MS = 45_000;
+const INSTALL_STUCK_NOTE = "업데이트가 끝나지 않았어요. 다시 눌러 주세요";
 
 // ---- types (mirror the Go JSON shapes) ----
 interface Profile {
@@ -275,6 +282,9 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<updater.UpdateInfo | null>(null); // manual badge
   const [applyingMsg, setApplyingMsg] = useState("");
   const [updateReason, setUpdateReason] = useState(""); // why it was not auto-installed
+  const [canInstall, setCanInstall] = useState(false); // Windows: installs in-app; else opens the release page
+  const [updateStuck, setUpdateStuck] = useState(false); // last install did not finish → badge says so
+  const installTimer = useRef<number | undefined>(undefined);
   const [releaseNotes, setReleaseNotes] = useState<{ version: string; notes: string } | null>(null);
 
   // key browser
@@ -375,9 +385,14 @@ export default function App() {
       //    quits in a moment). If it could not auto-install, show the manual
       //    "update now" badge (blocked=true, reason in the tooltip).
       try {
+        setCanInstall(await UpdateInstallSupported());
+      } catch {
+        /* no-op */
+      }
+      try {
         const r = await AutoUpdate();
         if (r?.applying) {
-          setApplyingMsg("새 버전 " + (r.info?.latestVersion ?? "") + " 설치 중… 잠시 후 다시 켜집니다");
+          showInstalling(r.info);
         } else if (r?.info?.available) {
           setUpdateInfo(r.info);
           setUpdateReason(r.reason ?? "");
@@ -389,12 +404,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Sticky "installing…" message: the app quits in a moment. If it is still
+  // alive after INSTALL_STUCK_MS, quitting was blocked and nothing was
+  // installed — drop the message and bring the manual badge back.
+  function showInstalling(info: updater.UpdateInfo) {
+    setApplyingMsg("새 버전 " + (info?.latestVersion ?? "") + " 설치 중… 잠시 후 다시 켜집니다");
+    window.clearTimeout(installTimer.current);
+    installTimer.current = window.setTimeout(() => {
+      setApplyingMsg("");
+      setUpdateInfo(info);
+      setUpdateStuck(true);
+    }, INSTALL_STUCK_MS);
+  }
+
   async function applyManualUpdate() {
     if (!updateInfo) return;
-    setApplyingMsg("새 버전 " + (updateInfo.latestVersion ?? "") + " 설치 중… 잠시 후 다시 켜집니다");
+    setUpdateStuck(false);
+    if (!canInstall) {
+      // Linux/macOS: only opens the release page; the app keeps running.
+      setApplyingMsg("브라우저에서 다운로드 페이지를 엽니다… " + (updateInfo.latestVersion ?? ""));
+      try {
+        await ApplyUpdate(updateInfo);
+      } catch (e: Any) {
+        setConnErr(String(e));
+      }
+      window.setTimeout(() => setApplyingMsg(""), 3000);
+      return;
+    }
+    showInstalling(updateInfo);
     try {
       await ApplyUpdate(updateInfo); // installs and quits; on failure opens the release page
     } catch (e: Any) {
+      window.clearTimeout(installTimer.current);
       setApplyingMsg("");
       setConnErr(String(e));
     }
@@ -804,6 +845,8 @@ export default function App() {
         updateInfo={updateInfo}
         applyingMsg={applyingMsg}
         updateReason={updateReason}
+        canInstall={canInstall}
+        updateStuck={updateStuck}
         onApplyUpdate={applyManualUpdate}
       />
 
@@ -1308,7 +1351,7 @@ export default function App() {
 }
 
 // ---------------- Banner ----------------
-function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profileName, updateInfo, updateReason, applyingMsg, onApplyUpdate }: Any) {
+function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profileName, updateInfo, updateReason, canInstall, updateStuck, applyingMsg, onApplyUpdate }: Any) {
   const master = topo?.master;
   const replicas = topo?.replicas ?? [];
   const sentinels = topo?.sentinels ?? [];
@@ -1371,11 +1414,14 @@ function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profi
         updateInfo && (
           <span
             className="badge"
-            title={(updateReason ? updateReason + "\n" : "") + "누르면 새 버전을 내려받아 설치하고 다시 켭니다"}
+            title={canInstall
+              ? (updateReason ? updateReason + "\n" : "") + "누르면 새 버전을 내려받아 설치하고 다시 켭니다"
+              : "브라우저에서 릴리스 페이지를 열어 새 버전을 직접 내려받습니다"}
             onClick={onApplyUpdate}
             style={{ background: "#3a2f12", color: "#ffcf6b", cursor: "pointer" }}
           >
-            ⬆️ 새 버전 {updateInfo.latestVersion} — 지금 업데이트
+            ⬆️ 새 버전 {updateInfo.latestVersion} —{" "}
+            {updateStuck ? INSTALL_STUCK_NOTE : canInstall ? "지금 업데이트" : "다운로드"}
           </span>
         )
       )}
