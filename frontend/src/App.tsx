@@ -22,7 +22,6 @@ import {
   ApplyUpdate,
   GetPendingReleaseNotes,
   MarkReleaseNotesSeen,
-  ShowUpdateModeNoticeOnce,
 } from "../wailsjs/go/main/App";
 import { updater } from "../wailsjs/go/models";
 import { EventsOn } from "../wailsjs/runtime";
@@ -275,6 +274,7 @@ export default function App() {
   // auto-update
   const [updateInfo, setUpdateInfo] = useState<updater.UpdateInfo | null>(null); // manual badge
   const [applyingMsg, setApplyingMsg] = useState("");
+  const [updateReason, setUpdateReason] = useState(""); // why it was not auto-installed
   const [releaseNotes, setReleaseNotes] = useState<{ version: string; notes: string } | null>(null);
 
   // key browser
@@ -361,9 +361,6 @@ export default function App() {
     if (autoApplyFired) return;
     autoApplyFired = true;
     (async () => {
-      // One-time notice: auto-update changed to notify-only due to the corporate
-      // EDR policy. Fire-and-forget (native dialog, self-guarded to show once).
-      ShowUpdateModeNoticeOnce().catch(() => { /* ignore */ });
       // 1) pop release notes stashed by the previous version, if any.
       try {
         const notes = await GetPendingReleaseNotes();
@@ -373,12 +370,18 @@ export default function App() {
       } catch {
         /* no-op */
       }
-      // 2) notify-only update check: if a newer build exists, show a manual
-      //    "download" badge. We never self-replace the running exe — endpoint
-      //    security (EDR) quarantines self-updating binaries.
+      // 2) startup update: if a newer build exists the backend downloads it,
+      //    verifies it and hands off to the new exe (applying=true → this app
+      //    quits in a moment). If it could not auto-install, show the manual
+      //    "update now" badge (blocked=true, reason in the tooltip).
       try {
         const r = await AutoUpdate();
-        if (r?.info?.available) setUpdateInfo(r.info);
+        if (r?.applying) {
+          setApplyingMsg("새 버전 " + (r.info?.latestVersion ?? "") + " 설치 중… 잠시 후 다시 켜집니다");
+        } else if (r?.info?.available) {
+          setUpdateInfo(r.info);
+          setUpdateReason(r.reason ?? "");
+        }
       } catch {
         /* offline / no repo yet — no-op */
       }
@@ -388,13 +391,12 @@ export default function App() {
 
   async function applyManualUpdate() {
     if (!updateInfo) return;
-    setApplyingMsg("브라우저에서 다운로드 페이지를 엽니다… " + (updateInfo.latestVersion ?? ""));
+    setApplyingMsg("새 버전 " + (updateInfo.latestVersion ?? "") + " 설치 중… 잠시 후 다시 켜집니다");
     try {
-      await ApplyUpdate(updateInfo); // opens the GitHub release page (no self-replace)
-      window.setTimeout(() => setApplyingMsg(""), 3000);
+      await ApplyUpdate(updateInfo); // installs and quits; on failure opens the release page
     } catch (e: Any) {
       setApplyingMsg("");
-      setConnErr("다운로드 페이지 열기 실패: " + String(e));
+      setConnErr(String(e));
     }
   }
 
@@ -801,6 +803,7 @@ export default function App() {
         profileName={selProfile?.name || ""}
         updateInfo={updateInfo}
         applyingMsg={applyingMsg}
+        updateReason={updateReason}
         onApplyUpdate={applyManualUpdate}
       />
 
@@ -1305,7 +1308,7 @@ export default function App() {
 }
 
 // ---------------- Banner ----------------
-function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profileName, updateInfo, applyingMsg, onApplyUpdate }: Any) {
+function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profileName, updateInfo, updateReason, applyingMsg, onApplyUpdate }: Any) {
   const master = topo?.master;
   const replicas = topo?.replicas ?? [];
   const sentinels = topo?.sentinels ?? [];
@@ -1368,11 +1371,11 @@ function Banner({ topo, connected, hasDB, dbInfo, dbErr, dbBusy, readOnly, profi
         updateInfo && (
           <span
             className="badge"
-            title="브라우저에서 릴리스 페이지를 열어 새 버전을 직접 내려받습니다 (자동 교체 안 함)"
+            title={(updateReason ? updateReason + "\n" : "") + "누르면 새 버전을 내려받아 설치하고 다시 켭니다"}
             onClick={onApplyUpdate}
             style={{ background: "#3a2f12", color: "#ffcf6b", cursor: "pointer" }}
           >
-            ⬆️ 새 버전 {updateInfo.latestVersion} — 다운로드
+            ⬆️ 새 버전 {updateInfo.latestVersion} — 지금 업데이트
           </span>
         )
       )}
