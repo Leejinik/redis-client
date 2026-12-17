@@ -67,6 +67,23 @@ var stallTimeout = 30 * time.Second
 // never set it, so a shipped binary cannot be pointed elsewhere.
 var testBase = ""
 
+// testStepDelay, when set at link time (e.g. -X ...updater.testStepDelay=3s),
+// pauses at each update step and writes "test-step: <name>" to update.log, so a
+// test can kill a process at a known point. Release builds never set it.
+var testStepDelay = ""
+
+func testPause(logf func(string, ...any), step string) {
+	if testStepDelay == "" {
+		return
+	}
+	d, err := time.ParseDuration(testStepDelay)
+	if err != nil || d <= 0 {
+		return
+	}
+	logf("test-step: %s (pausing %s)", step, d)
+	time.Sleep(d)
+}
+
 func apiBase() string {
 	if testBase != "" {
 		return testBase
@@ -349,6 +366,7 @@ func (u *Updater) Stage(ctx context.Context, info UpdateInfo) (string, error) {
 	if err := u.download(ctx, info.DownloadURL, dst, info.Size, info.SHA256); err != nil {
 		return "", err
 	}
+	testPause(u.Logf, "staged")
 	return dst, nil
 }
 

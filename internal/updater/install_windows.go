@@ -92,6 +92,7 @@ func RunInstallerIfRequested(version string) bool {
 		return false
 	}
 	logf := func(format string, args ...any) { appendLog(a.configDir, "installer: "+format, args...) }
+	testPause(logf, "before-ready")
 	if a.readyFile != "" {
 		_ = os.WriteFile(a.readyFile, []byte(version), 0644)
 	}
@@ -115,6 +116,7 @@ func RunInstallerIfRequested(version string) bool {
 		return true
 	}
 
+	testPause(logf, "waiting-old")
 	if a.waitPID > 0 {
 		exited, err := waitForExit(a.waitPID, waitOldExit)
 		if err != nil {
@@ -146,6 +148,7 @@ func RunInstallerIfRequested(version string) bool {
 		_ = os.Remove(tmp)
 		return restartOld("copy new exe next to target: " + err.Error())
 	}
+	testPause(logf, "copied")
 	var renameErr error
 	for i := 1; i <= replaceTries; i++ {
 		if renameErr = os.Rename(tmp, a.target); renameErr == nil {
@@ -159,6 +162,7 @@ func RunInstallerIfRequested(version string) bool {
 		return restartOld("replace target: " + renameErr.Error())
 	}
 	logf("replaced %s with %s", a.target, version)
+	testPause(logf, "replaced")
 	if err := startDetached(a.target, FlagUpdated); err != nil {
 		logf("start new app: %v", err)
 		return true
