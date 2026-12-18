@@ -92,22 +92,17 @@ func NonUpdaterArgs() []string {
 
 // Installer is the install-mode process started by Launch.
 type Installer struct {
-	done chan struct{} // closed when the process has exited
-	err  error         // its exit error, valid once done is closed
+	alive func() bool // asks the OS directly whether the process still runs
 }
 
 // Alive reports whether the installer process is still running. The old app
 // checks this right before it quits: if the installer was killed (e.g. by an
 // antivirus) or gave up (this app was frozen past its 30 s wait), nobody would
 // start an app after the quit, so the old app must stay open instead.
+//
+// It asks the OS at the moment of the call instead of waiting for a goroutine
+// to notice the exit: after this app is frozen and thawed, that goroutine may
+// not have run yet (test E3).
 func (i *Installer) Alive() bool {
-	if i == nil || i.done == nil {
-		return false
-	}
-	select {
-	case <-i.done:
-		return false
-	default:
-		return true
-	}
+	return i != nil && i.alive != nil && i.alive()
 }

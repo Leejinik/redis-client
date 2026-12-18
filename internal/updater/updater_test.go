@@ -247,14 +247,16 @@ func TestInstallerAlive(t *testing.T) {
 	if none.Alive() {
 		t.Fatal("nil installer must not be alive")
 	}
-	i := &Installer{done: make(chan struct{})}
+	running := true
+	i := &Installer{alive: func() bool { return running }}
 	if !i.Alive() {
 		t.Fatal("running installer must be alive")
 	}
-	close(i.done)
-	for n := 0; n < 2; n++ { // asking twice must not flip back to alive
-		if i.Alive() {
-			t.Fatal("exited installer must not be alive")
-		}
+	running = false
+	if i.Alive() {
+		t.Fatal("exited installer must not be alive")
+	}
+	if (&Installer{}).Alive() {
+		t.Fatal("installer without a probe must not be alive")
 	}
 }

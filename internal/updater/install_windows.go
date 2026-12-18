@@ -61,21 +61,44 @@ func (u *Updater) Launch(staged string, info UpdateInfo) (*Installer, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start installer: %w", err)
 	}
-	inst := &Installer{done: make(chan struct{})}
-	go func() { inst.err = cmd.Wait(); close(inst.done) }()
+	// Keep our own handle to the process: Alive() asks the OS through it, and
+	// holding it means the PID cannot be reused by another process meanwhile.
+	h, herr := syscall.OpenProcess(synchronize, false, uint32(cmd.Process.Pid))
+	done := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(done) }()
+	inst := &Installer{alive: func() bool {
+		if herr != nil { // no handle: fall back to what Wait has seen so far
+			select {
+			case <-done:
+				return false
+			default:
+				return true
+			}
+		}
+		ev, err := syscall.WaitForSingleObject(h, 0)
+		return err == nil && ev == waitTimeout
+	}}
+	closeHandle := func() {
+		if herr == nil {
+			_ = syscall.CloseHandle(h)
+		}
+	}
 
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(ready); err == nil {
-			return inst, nil // installer is alive and waiting for us to exit
+			return inst, nil // installer is alive and waiting for us to exit (handle stays open until we quit)
 		}
 		select {
-		case <-inst.done:
-			return nil, fmt.Errorf("installer exited before it was ready: %v", inst.err)
+		case <-done:
+			closeHandle()
+			return nil, fmt.Errorf("installer exited before it was ready: %v", waitErr)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 	_ = cmd.Process.Kill()
+	closeHandle()
 	return nil, errors.New("installer did not report ready in time")
 }
 
