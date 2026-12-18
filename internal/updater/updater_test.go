@@ -241,3 +241,20 @@ func TestDownloadStall(t *testing.T) {
 		t.Errorf("slow but moving download must succeed: %v", err)
 	}
 }
+
+func TestInstallerAlive(t *testing.T) {
+	var none *Installer
+	if none.Alive() {
+		t.Fatal("nil installer must not be alive")
+	}
+	i := &Installer{done: make(chan struct{})}
+	if !i.Alive() {
+		t.Fatal("running installer must be alive")
+	}
+	close(i.done)
+	for n := 0; n < 2; n++ { // asking twice must not flip back to alive
+		if i.Alive() {
+			t.Fatal("exited installer must not be alive")
+		}
+	}
+}

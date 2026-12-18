@@ -28,21 +28,22 @@ const (
 func InstallSupported() bool { return true }
 
 // Launch starts the staged exe in install mode and waits (up to readyTimeout)
-// until it has written the ready file. Only when Launch returns nil may the
-// caller quit; on error the staged process (if any) has been stopped and the
-// current app should keep running.
+// until it has written the ready file. Only when Launch returns no error may
+// the caller quit, and only while the returned Installer is still Alive; on
+// error the staged process (if any) has been stopped and the current app
+// should keep running.
 //
 // Exactly ONE process is started here. There are no retries that spawn more.
-func (u *Updater) Launch(staged string, info UpdateInfo) error {
+func (u *Updater) Launch(staged string, info UpdateInfo) (*Installer, error) {
 	exePath, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("locate exe: %w", err)
+		return nil, fmt.Errorf("locate exe: %w", err)
 	}
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = resolved
 	}
 	if strings.EqualFold(filepath.Clean(exePath), filepath.Clean(staged)) {
-		return errors.New("staged exe is the running exe")
+		return nil, errors.New("staged exe is the running exe")
 	}
 	ready := filepath.Join(filepath.Dir(staged), "ready")
 	_ = os.Remove(ready)
@@ -58,24 +59,24 @@ func (u *Updater) Launch(staged string, info UpdateInfo) error {
 	)
 	cmd.Dir = filepath.Dir(staged)
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start installer: %w", err)
+		return nil, fmt.Errorf("start installer: %w", err)
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	inst := &Installer{done: make(chan struct{})}
+	go func() { inst.err = cmd.Wait(); close(inst.done) }()
 
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(ready); err == nil {
-			return nil // installer is alive and waiting for us to exit
+			return inst, nil // installer is alive and waiting for us to exit
 		}
 		select {
-		case err := <-exited:
-			return fmt.Errorf("installer exited before it was ready: %v", err)
+		case <-inst.done:
+			return nil, fmt.Errorf("installer exited before it was ready: %v", inst.err)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 	_ = cmd.Process.Kill()
-	return errors.New("installer did not report ready in time")
+	return nil, errors.New("installer did not report ready in time")
 }
 
 // RunInstallerIfRequested must be the FIRST call in main(). It returns true

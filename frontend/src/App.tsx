@@ -410,11 +410,17 @@ export default function App() {
   function showInstalling(info: updater.UpdateInfo) {
     setApplyingMsg("새 버전 " + (info?.latestVersion ?? "") + " 설치 중… 잠시 후 다시 켜집니다");
     window.clearTimeout(installTimer.current);
-    installTimer.current = window.setTimeout(() => {
+    const giveUp = () => {
+      window.clearTimeout(installTimer.current);
+      offCancelled();
       setApplyingMsg("");
       setUpdateInfo(info);
       setUpdateStuck(true);
-    }, INSTALL_STUCK_MS);
+    };
+    // The backend stays open (and emits this) when the installer died before
+    // this app quit; otherwise the timer covers a quit that was blocked.
+    const offCancelled = EventsOn("update:cancelled", giveUp);
+    installTimer.current = window.setTimeout(giveUp, INSTALL_STUCK_MS);
   }
 
   async function applyManualUpdate() {
