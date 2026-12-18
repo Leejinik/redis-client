@@ -74,6 +74,9 @@ func releaseAssetName() string {
 		// e.g. redis-client-linux-amd64. GOARCH keeps this honest if an arm64
 		// job is ever added to the workflow.
 		return "redis-client-linux-" + runtime.GOARCH
+	case "darwin":
+		// One universal .app (Intel + Apple Silicon), zipped by the macOS job.
+		return "redis-client-macos-universal.zip"
 	default:
 		return "redis-client.exe"
 	}
